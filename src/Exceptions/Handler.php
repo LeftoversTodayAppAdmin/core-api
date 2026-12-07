@@ -4,12 +4,15 @@ namespace Fleetbase\Exceptions;
 
 use Fleetbase\Support\Utils;
 use Illuminate\Auth\AuthenticationException;
+use Illuminate\Database\DetectsConcurrencyErrors;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Foundation\Exceptions\Handler as ExceptionHandler;
 use Illuminate\Support\Str;
 
 class Handler extends ExceptionHandler
 {
+    use DetectsConcurrencyErrors;
+
     /**
      * A list of the exception types that are not reported.
      *
@@ -79,11 +82,45 @@ class Handler extends ExceptionHandler
      */
     public function render($request, \Throwable $exception)
     {
+        if ($this->isWriteConflict($exception)) {
+            return $this->writeConflictResponse();
+        }
+
         if ($this->shouldManuallyHandleException($exception)) {
             return $this->manuallyHandleException($exception);
         }
 
         return parent::render($request, $exception);
+    }
+
+    /**
+     * Whether the exception, or one it wraps, is a deadlock or write conflict
+     * (SQLSTATE 40001, error 1213, a Galera WSREP abort, a lock wait timeout).
+     *
+     * On a database cluster with more than one writer, two servers that change
+     * the same row at the same moment make the later commit fail this way, and
+     * so can MySQL's own deadlocks. The write did not happen and trying it again
+     * almost always works (dispatch-fleetbase #84).
+     */
+    protected function isWriteConflict(\Throwable $exception): bool
+    {
+        for ($e = $exception; $e !== null; $e = $e->getPrevious()) {
+            if ($this->causedByConcurrencyError($e)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The answer for a write conflict: 503 with Retry-After, which HTTP clients
+     * treat as "try again", and one line with no SQL, bindings or table names.
+     * This is the one place that covers every write path (dispatch-fleetbase #84).
+     */
+    protected function writeConflictResponse(): \Illuminate\Http\JsonResponse
+    {
+        return response()->error('The data was being changed by another request. Please retry.', 503)->withHeaders(['Retry-After' => '1']);
     }
 
     /**

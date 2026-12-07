@@ -62,6 +62,7 @@ namespace {
     use Fleetbase\Models\User;
     use Illuminate\Auth\AuthenticationException;
     use Illuminate\Database\Eloquent\ModelNotFoundException;
+    use Illuminate\Database\QueryException;
     use Illuminate\Http\Exceptions\ThrottleRequestsException;
     use Illuminate\Http\Request;
     use Illuminate\Session\TokenMismatchException;
@@ -336,5 +337,51 @@ namespace {
             ->and($response->getData(true))->toBe([
                 'errors' => ['Manually handled failure'],
             ]);
+    });
+
+    // What a Galera node (or a MySQL deadlock) throws; dispatch-fleetbase #84.
+    function handler_write_conflict(string $message = 'SQLSTATE[40001]: Serialization failure: 1213 Deadlock found when trying to get lock; try restarting transaction', string $sqlState = '40001'): QueryException
+    {
+        $pdo = new PDOException($message);
+        (new ReflectionProperty(PDOException::class, 'code'))->setValue($pdo, $sqlState);
+
+        return new QueryException('mysql', 'update `orders` set `status` = ? where `uuid` = ?', ['dispatched', 'secret-uuid'], $pdo);
+    }
+
+    it('answers a write conflict with a retryable 503 and no sql', function (Throwable $exception) {
+        $handler = exception_handler_subject();
+
+        $response = $handler->render(Request::create('/v1/orders/order_1', 'PUT'), $exception);
+
+        expect($response->getStatusCode())->toBe(503)
+            ->and($response->headers->get('Retry-After'))->toBe('1')
+            ->and($response->getData(true))->toBe([
+                'errors' => ['The data was being changed by another request. Please retry.'],
+            ]);
+    })->with([
+        'sqlstate 40001, error 1213' => fn () => handler_write_conflict(),
+        'galera wsrep abort'         => fn () => handler_write_conflict('WSREP detected deadlock/conflict and aborted the transaction. Try restarting the transaction', 'HY000'),
+        'lock wait timeout'          => fn () => handler_write_conflict('Lock wait timeout exceeded; try restarting transaction', 'HY000'),
+        'wrapped by another error'   => fn () => new RuntimeException('Order update failed', 0, handler_write_conflict()),
+    ]);
+
+    it('keeps the 503 free of the statement and its bindings when debugging is on', function () {
+        bind_test_container(['app.debug' => true]);
+        Facade::clearResolvedInstances();
+        $handler = new Handler(app());
+
+        $response = $handler->render(Request::create('/v1/orders/order_1', 'PUT'), handler_write_conflict());
+
+        expect($response->getStatusCode())->toBe(503)
+            ->and($response->getContent())->not->toContain('update `orders`')
+            ->and($response->getContent())->not->toContain('secret-uuid')
+            ->and($response->getContent())->not->toContain('Deadlock');
+    });
+
+    it('leaves other database errors to the framework renderer', function () {
+        $handler = exception_handler_subject();
+
+        expect(fn () => $handler->render(Request::create('/v1/orders', 'POST'), handler_write_conflict("SQLSTATE[42S22]: Column not found: 1054 Unknown column 'x'", '42S22')))
+            ->toThrow(QueryException::class);
     });
 }
