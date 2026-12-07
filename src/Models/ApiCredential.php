@@ -10,6 +10,8 @@ use Fleetbase\Traits\HasApiModelBehavior;
 use Fleetbase\Traits\HasPolicies;
 use Fleetbase\Traits\HasUuid;
 use Fleetbase\Traits\Searchable;
+use Illuminate\Database\DetectsConcurrencyErrors;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
@@ -27,6 +29,14 @@ class ApiCredential extends Model
     use Filterable;
     use HasPolicies;
     use HasPermissions;
+    use DetectsConcurrencyErrors;
+
+    /**
+     * How stale last_used_at may get before a request writes it again.
+     *
+     * @var int
+     */
+    public const LAST_USED_PRECISION_SECONDS = 60;
 
     /**
      * The database table used by the model.
@@ -185,10 +195,31 @@ class ApiCredential extends Model
     /**
      * Update the datetime of the last usage.
      *
-     * @return bool
+     * Every API request calls this, so a key shared by several app servers
+     * makes this row the hottest one in the database. On a multi-writer
+     * cluster (MariaDB Galera) two servers writing it at the same moment make
+     * one of the requests fail with a deadlock (1213), and that failed the
+     * whole request with a 500. A minute of precision is plenty for "last
+     * used", so the row is written at most once a minute, and a deadlock on
+     * this write is ignored instead of failing the request.
+     *
+     * @return bool true when the row was written
      */
     public function trackLastUsed()
     {
-        return $this->update(['last_used_at' => now()]);
+        $lastUsedAt = $this->last_used_at;
+        if ($lastUsedAt instanceof \DateTimeInterface && Carbon::instance($lastUsedAt)->gt(now()->subSeconds(static::LAST_USED_PRECISION_SECONDS))) {
+            return false;
+        }
+
+        try {
+            return $this->update(['last_used_at' => now()]);
+        } catch (QueryException $exception) {
+            if ($this->causedByConcurrencyError($exception)) {
+                return false;
+            }
+
+            throw $exception;
+        }
     }
 }
